@@ -1,0 +1,40 @@
+# Rename this file to `.gitignore` when this tree is checked into git.
+# (The Perchance src store disallows leading-dot path segments.)
+
+# Build trees
+build/
+out/
+install/
+
+# CMake / Ninja / IDE
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.ninja
+.ninja_*
+.vs/
+.vscode/
+*.user
+*.sln
+*.vcxproj*
+
+# Compiled output
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Local SeriesBridge data (profiles, caches, logs, reports)
+seriesbridge_data/
+*.log
+report.json
+
+# Dependencies / packaging
+vcpkg_installed/
+*.zip
+*.7z
