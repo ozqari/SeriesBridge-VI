@@ -1,0 +1,303 @@
+# SeriesBridge automatic release workflow.
+#
+# INSTALL NOTE (Perchance src store disallows leading-dot path segments, so
+# this file cannot live at `.github/workflows/` inside `src/`):
+#   source:  src/cpp/github/workflows/release.yml   (this file)
+#   install: run `pwsh src/cpp/tools/install_github_workflows.ps1` (or
+#            `sh src/cpp/tools/install_github_workflows.sh`) from a real git
+#            checkout whose root contains `src/cpp/` (or IS `src/cpp/`).
+#            The installer copies this file to `.github/workflows/release.yml`
+#            and `src/cpp/gitignore.txt` to `.gitignore`.
+# After installing, pushing a tag like `v0.2.0` builds, tests, packages, and
+# publishes the GitHub Release automatically. `workflow_dispatch` stages the
+# same artifacts WITHOUT publishing (useful for dry runs).
+#
+# Design constraints (from src/cpp/../AGENTS.md section 10 + README):
+# - Least privilege: top-level `contents: read`; build job gets
+#   `contents: read` + `actions: write` (artifact upload only); release job
+#   gets `contents: write` (release creation) + `actions: read` (download).
+# - Pinned third-party actions by immutable commit SHA (version in comment).
+# - No `pull_request` trigger: untrusted PR code never runs with secrets.
+#   Secrets (GITHUB_TOKEN) are only used in the `release` job via `gh`.
+# - Build/test/package never execute downloaded binaries; CTest runs only
+#   binaries compiled from the reviewed source in the same job.
+# - Artifacts: windows-x64 zip + SPDX SBOM + SHA256SUMS + version.txt.
+#   Binaries are currently UNSIGNED; verification is via SHA256SUMS on the
+#   Release page. See `src/cpp/github/README.md` for the signing plan.
+# - Reproducibility: exact configure/build/test commands are logged and
+#   repeated in the release notes; see `src/cpp/github/README.md`.
+
+name: release
+
+run-name: release ${{ github.ref_name }} (${{ github.sha }})
+
+# Least privilege by default; each job narrows further below.
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Staging label for a manual dry run (e.g. v0.1.0-test). Nothing is published unless this run is on a tag."
+        required: false
+        default: "v0.1.0-test"
+        type: string
+
+env:
+  BUILD_TYPE: Release
+  CMAKE_MIN: "3.26"
+
+jobs:
+  # Separate build/test/package permission set from release (AGENTS.md 10).
+  build-test-package:
+    name: build / test / package (windows-x64)
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: write # upload-artifact only
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source (no credentials kept)
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up MSVC environment
+        # ilammy/msvc-dev-cmd v1.13.0
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+
+      - name: Resolve source dir and version
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = if (Test-Path "src/cpp/CMakeLists.txt") { "src/cpp" } else { "." }
+          "SRC_DIR=$src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "SRC_DIR=$src"
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ inputs.version }}" }
+          $tag = $tag.Trim()
+          $ver = $tag -replace '^v',''
+          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z\.\-]+)?(\+[0-9A-Za-z\.\-]+)?$') {
+            $short = $env:GITHUB_SHA.Substring(0,7)
+            $ver = "0.0.0-dev+$short"
+            $tag = "v$ver"
+            Write-Host "WARNING: non-semver ref; using staging version $ver (nothing will be published)."
+          }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RELEASE_VERSION=$ver RELEASE_TAG=$tag"
+
+      - name: Show toolchain versions
+        run: |
+          cmake --version
+          ninja --version
+          cl 2>&1 | Select-Object -First 2
+          git rev-parse HEAD
+
+      - name: Configure (Release, Ninja, Qt OFF)
+        run: cmake -S "$env:SRC_DIR" -B build/release -G Ninja -DCMAKE_BUILD_TYPE="$env:BUILD_TYPE" -DSERIESBRIDGE_WITH_QT=OFF -DSERIESBRIDGE_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build/release --config "$env:BUILD_TYPE"
+
+      - name: Test (CTest, all suites must pass)
+        run: ctest --test-dir build/release --output-on-failure
+
+      - name: Stage package + SBOM + hashes (no game files, no secrets)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = $env:SRC_DIR
+          $ver = $env:RELEASE_VERSION
+          $stage = "dist/SeriesBridge-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          # Binaries built from this source in this job. Qt GUI is
+          # intentionally excluded (SERIESBRIDGE_WITH_QT=OFF default).
+          $bins = @(
+            "build/release/apps/launcher/sb_launcher.exe",
+            "build/release/apps/runtime/sb_runtime.exe",
+            "build/release/tools/pe_inspect/pe_inspect.exe",
+            "build/release/tools/shader_scan/shader_scan.exe"
+          )
+          foreach ($b in $bins) {
+            if (-not (Test-Path $b)) { throw "missing expected binary: $b" }
+            Copy-Item $b $stage/
+          }
+
+          # Docs shipped alongside the binaries (if present in this layout).
+          foreach ($d in @("README.md", "SECURITY.md", "THIRD_PARTY.md")) {
+            $p = Join-Path $src $d
+            if (Test-Path $p) { Copy-Item $p (Join-Path $stage $d) }
+          }
+
+          # Refuse to package anything that looks like protected title
+          # content, dumps, or key material (synthetic fixtures only).
+          $bad = Get-ChildItem -Recurse -File $stage -Include *.xex,*.xvd,*.xvc,*.gdk,*.pdmp,*.dmp,*.pfx,*.pem,id_rsa* -ErrorAction SilentlyContinue
+          if ($bad) { $bad | ForEach-Object { Write-Host "BLOCKED FILE: $($_.FullName)" }; throw "blocked file extension present in package" }
+
+          # version.txt: provenance stamp for the release notes / SBOM.
+          $stamp = @(
+            "SeriesBridge $ver",
+            "tag: $($env:RELEASE_TAG)",
+            "commit: $($env:GITHUB_SHA)",
+            "built: $((Get-Date).ToUniversalTime().ToString('o'))",
+            "runner: windows-2022, $env:BUILD_TYPE, Ninja, Qt OFF (portable core + CTest)",
+            "source: $src (repo root layout auto-detected)",
+            "signing: UNSIGNED (verify with SHA256SUMS.txt; see github/README.md)"
+          )
+          $stamp | Out-File (Join-Path $stage "version.txt") -Encoding utf8
+
+          # Minimal SPDX 2.3 SBOM: this scaffold has no third-party RUNTIME
+          # dependencies (C++20 stdlib + Windows SDK + MSVC toolchain only).
+          # Build-system facts live in CMakeLists/CMakePresets; MIT-licensed
+          # math/data notes live in THIRD_PARTY.md (shipped above).
+          $files = Get-ChildItem -File $stage | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            @{ name = $_.Name; sha256 = $h; size = $_.Length }
+          }
+          $sbom = [ordered]@{
+            spdxVersion = "SPDX-2.3"
+            dataLicense = "CC0-1.0"
+            SPDXID = "SPDXRef-DOCUMENT"
+            name = "SeriesBridge-$ver-windows-x64"
+            documentNamespace = "https://perchance.org/seriesbridge/sbom/$ver/$($env:GITHUB_SHA)"
+            creationInfo = [ordered]@{
+              created = (Get-Date).ToUniversalTime().ToString('o')
+              creators = @("Tool: SeriesBridge-release-workflow")
+            }
+            packages = @(
+              [ordered]@{
+                SPDXID = "SPDXRef-Package-SeriesBridge"
+                name = "SeriesBridge"
+                versionInfo = $ver
+                downloadLocation = "NOASSERTION"
+                filesAnalyzed = $false
+                supplier = "NOASSERTION"
+                licenseConcluded = "NOASSERTION"
+                licenseDeclared = "NOASSERTION"
+                copyrightText = "NOASSERTION"
+                comment = "Early scaffold: launcher/runtime shells + checked parsers + unit tests. No title compatibility. No game code executed."
+              }
+            )
+            files = @($files | ForEach-Object {
+              [ordered]@{
+                fileName = $_.name
+                SPDXID = "SPDXRef-File-$($_.name -replace '[^A-Za-z0-9\.\-]','_')"
+                checksums = @(@{ algorithm = "SHA256"; checksumValue = $_.sha256 })
+              }
+            })
+          }
+          $sbom | ConvertTo-Json -Depth 6 | Out-File (Join-Path $stage "sbom.spdx.json") -Encoding utf8
+
+          # Zip + SHA256SUMS (hash the shippable files, not the zip of them
+          # plus itself in a confusing order: hash each artifact file).
+          $zip = "dist/SeriesBridge-$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $sums = @()
+          foreach ($f in @( $zip, (Join-Path $stage "sbom.spdx.json"), (Join-Path $stage "version.txt") )) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $sums += "$h  $(Split-Path $f -Leaf)"
+          }
+          # Also record per-binary hashes for operators who unpack first.
+          foreach ($b in Get-ChildItem -File $stage/*.exe) {
+            $h = (Get-FileHash $b.FullName -Algorithm SHA256).Hash.ToLower()
+            $sums += "$h  $($b.Name)"
+          }
+          $sums | Out-File "dist/SHA256SUMS.txt" -Encoding utf8
+          Write-Host "---- dist/ ----"
+          Get-ChildItem -Recurse dist | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+
+      - name: Upload staged artifacts
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: seriesbridge-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 9
+
+  # Separate release permission set: only this job can publish (AGENTS.md 10).
+  # It never builds and never executes the artifacts (hash-verify + upload).
+  publish:
+    name: publish GitHub Release
+    needs: build-test-package
+    # Publish only for real tag pushes; manual dispatches stop at artifacts.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # gh release create
+      actions: read   # download-artifact
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download staged artifacts
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: seriesbridge-dist
+          path: release-assets
+
+      - name: Verify hashes (never execute artifacts)
+        run: |
+          set -euo pipefail
+          ls -la release-assets/
+          find release-assets -maxdepth 2 -type f -printf '%p\n'
+          ( cd release-assets && sha256sum -c SHA256SUMS.txt )
+
+      - name: Create GitHub Release (gh, no third-party action)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          ls release-assets/
+          ZIP=( release-assets/*.zip )
+          test ${#ZIP[@]} -eq 1
+          {
+            echo "SeriesBridge $TAG (early scaffold, Windows x64)"
+            echo ""
+            echo "Status: planning / early architecture. Launcher/runtime shells,"
+            echo "checked parsers, and unit tests only. No title compatibility."
+            echo "Game files are never included; inputs in this tree are synthetic."
+            echo ""
+            echo "Contents: sb_launcher + sb_runtime + pe_inspect + shader_scan"
+            echo "(Release, Ninja, Qt GUI not included), README/SECURITY/THIRD_PARTY,"
+            echo "version.txt, sbom.spdx.json, SHA256SUMS.txt."
+            echo ""
+            echo "Tests: full CTest suite passed on windows-2022 before packaging"
+            echo "(see the build-test-package job log for this tag)."
+            echo ""
+            echo "Verify (PowerShell):"
+            echo "  Get-FileHash <file> -Algorithm SHA256  # compare with SHA256SUMS.txt"
+            echo "Verify (bash):"
+            echo "  sha256sum -c SHA256SUMS.txt"
+            echo ""
+            echo "Signing: artifacts are UNSIGNED. Verification is by SHA256SUMS"
+            echo "on this Release page plus the git tag/commit. A signing identity"
+            echo "and verification method will be documented here once signing"
+            echo "infrastructure exists (see src/cpp/github/README.md)."
+            echo ""
+            echo "Reproduce: install MSVC + Ninja + CMake >= $CMAKE_MIN, then"
+            echo "  cmake -S <root-or-src/cpp> -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DSERIESBRIDGE_WITH_QT=OFF"
+            echo "  cmake --build build/release --config Release"
+            echo "  ctest --test-dir build/release --output-on-failure"
+            echo "Commit: ${{ github.sha }}"
+          } > release-assets/RELEASE_NOTES.md
+          ARGS=( --title "SeriesBridge $TAG" --notes-file release-assets/RELEASE_NOTES.md )
+          if [[ "$VER" == 0.* ]]; then ARGS+=( --prerelease ); fi
+          gh release create "$TAG" "${ARGS[@]}" \
+            "${ZIP[0]}" \
+            release-assets/sbom.spdx.json \
+            release-assets/SHA256SUMS.txt \
+            release-assets/RELEASE_NOTES.md
